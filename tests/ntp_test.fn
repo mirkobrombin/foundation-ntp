@@ -1,0 +1,213 @@
+package ntp
+
+import octets
+import std.net
+import std.text
+import std.time
+import vec
+
+// What a server says to a question.
+struct manner {
+    stratum u64
+    leap u64
+    mark String
+    // Holds the seconds since 1900 that it tells.
+    seconds u64
+    isForged bool
+}
+
+fn usual(seconds u64) manner {
+    manner {
+        stratum = 2
+        leap = 0
+        mark = "GPS "
+        seconds = seconds
+        isForged = false
+    }
+}
+
+fn reply(asked octets.Octets, manner manner, isRight bool) octets.Octets {
+    var out = octets.New()
+    out.Push((manner.leap << 6) | 0x24)
+    out.Push(manner.stratum)
+    out.Resize(4, 0)
+    out.PushBig(0x00000800, 4)
+    out.PushBig(0x00000400, 4)
+    out.AddText(manner.mark)
+    out.Resize(24, 0)
+    const mark = asked.Big(40, 8)
+    out.PushBig(mark if isRight else mark ^ 1, 8)
+    out.PushBig(manner.seconds << 32, 8)
+    out.PushBig((manner.seconds << 32) | 0x1000, 8)
+    out
+}
+
+struct heard {
+    socket own net.UdpSocket
+    data octets.Octets
+    host String
+    port u64
+}
+
+task listen($socket own net.UdpSocket) heard {
+    const deadline = net.DeadlineAfter(time.Seconds(10)) else {
+        panic("deadline")
+    }
+    const waiting = spawn net.ReceiveDatagramUntil($socket, 4096, deadline)
+    const waited = $waiting.wait()
+    const net.DatagramReceiveOutcome { Socket Value } = waited
+    const came = Value else {
+        panic("nobody asked")
+    }
+    const net.Datagram { Data Address Port } = came
+    const data = octets.FromBytes(Data)
+    heard { socket = Socket data = data host = Address port = Port }
+}
+
+task say(
+    $socket own net.UdpSocket,
+    $data octets.Octets,
+    $host String,
+    port u64
+) own net.UdpSocket {
+    const sending = spawn net.SendDatagram($socket, $host, port, $data.Bytes())
+    const sent = $sending.wait()
+    const net.DatagramSendOutcome { Socket Value } = sent
+    Value else {
+        panic("cannot answer")
+    }
+    Socket
+}
+
+// Answers some questions.
+task serve($socket own net.UdpSocket, $manner manner, times u64) void {
+    var current = socket
+    var left = times
+    while left > 0 {
+        left -= 1
+        const listening = spawn listen($current)
+        const got = $listening.wait()
+        const heard { socket as next data host port } = got
+        var after = next
+        if manner.isForged {
+            const wrong = reply(data, manner, false)
+            const lying = spawn say($after, $wrong, $text.Copy(host), port)
+            const lied = $lying.wait()
+            after = lied
+        }
+        const right = reply(data, manner, true)
+        const saying = spawn say($after, $right, $host, port)
+        const said = $saying.wait()
+        current = said
+    }
+}
+
+fn ask($manner manner, times u64) Result<Clock, Error> {
+    const socket = net.OpenDatagram("127.0.0.1", 0, false) else {
+        panic("cannot listen")
+    }
+    var config = From(["127.0.0.1"])
+    config.Port = socket.Port
+    config.Samples = times
+    const work = spawn serve($socket, $manner, times)
+    const reading = config.Read()
+    const out = $reading.wait()
+    $work.wait()
+    out
+}
+
+fn fault(result Result<Clock, Error>) String {
+    match result {
+        Ok(clock): "none"
+        Err(reason): Reason(reason)
+    }
+}
+
+test "the time of a server is taken" {
+    // This is the first second of 2026.
+    const got = ask($usual(3976214400), 3)
+    const clock = got else reason {
+        panic(Reason(reason))
+    }
+    expect(clock.Stratum == 2 && clock.Leap == 0)
+    expect(clock.Unix() == 1767225600)
+    // Half of 1/32 of a second and 1/64 of one, and the way.
+    expect(clock.Doubt > 31250000 && clock.Doubt < 1000000000)
+    const first = clock.Now()
+    const second = clock.Now()
+    expect(second >= first)
+}
+
+test "answers with another number are passed over" {
+    var manner = usual(3976214400)
+    manner.isForged = true
+    expect(fault(ask($manner, 1)) == "none")
+}
+
+test "the time goes on after 2036" {
+    expect(unixTime(0xFFFFFFFF << 32) == 2085978495000000000)
+    expect(unixTime(1 << 31) == 2085978496500000000)
+    expect(unixTime(0x83AA7E80 << 32) == 0)
+    expect(shortTime(0x00018000) == 1500000000)
+}
+
+test "servers that know nothing are refused" {
+    var lost = usual(3976214400)
+    lost.leap = 3
+    expect(fault(ask($lost, 1)) == "the server does not know the time")
+    const old = usual(3000000000)
+    expect(fault(ask($old, 1)) == "the server does not know the time")
+    var angry = usual(3976214400)
+    angry.stratum = 0
+    angry.mark = "RATE"
+    const wanted = "the server does not want to be asked: RATE"
+    expect(fault(ask($angry, 1)) == wanted)
+    const nobody = From([])
+    const reading = nobody.Read()
+    const got = $reading.wait()
+    expect(fault(got) == "there is no server to ask")
+}
+
+test "a silent server ends the wait" {
+    const socket = net.OpenDatagram("127.0.0.1", 0, false) else {
+        panic("cannot listen")
+    }
+    var config = From(["127.0.0.1"])
+    config.Port = socket.Port
+    config.Samples = 2
+    config.Patience = time.Milliseconds(100)
+    const reading = config.Read()
+    const got = $reading.wait()
+    expect(fault(got) == "no answer came in time")
+}
+
+fn clockAt(seconds u64, doubt u64) Clock {
+    Clock {
+        Server = "test"
+        Stratum = 1
+        Delay = 0
+        Doubt = doubt * billion()
+        Leap = 0
+        base = seconds * billion()
+        start = time.MonotonicNow()
+    }
+}
+
+fn chosen(clocks [Clock]) u64 {
+    var list = vec.New<Clock>()
+    for clock in clocks {
+        list.Push(clock.Copy())
+    }
+    const best = agreed(list) else {
+        return 0
+    }
+    best.base / billion()
+}
+
+test "most clocks must agree" {
+    expect(chosen([clockAt(100, 5)]) == 100)
+    // One is far off, and the surest of the others counts.
+    expect(chosen([clockAt(100, 5), clockAt(500, 1), clockAt(103, 2)]) == 103)
+    expect(chosen([clockAt(100, 5), clockAt(500, 1)]) == 0)
+    expect(chosen([clockAt(100, 1), clockAt(200, 1), clockAt(300, 1)]) == 0)
+}

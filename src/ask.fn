@@ -1,0 +1,222 @@
+package ntp
+
+import octets
+import std.bytes
+import std.net
+import std.text
+import std.time
+import vec
+
+task readAll($config Config) Result<Clock, Error> {
+    if config.Servers.IsEmpty() return .Err(.NoServer)
+    var asking = vec.New<Task<Result<Clock, Error>>>()
+    var at usize = 0
+    while at < config.Servers.Len() {
+        const name = config.Servers.At(at, text.Copy) else {
+            return .Err(.NoServer)
+        }
+        asking.Push(spawn askOne(
+                $name,
+                config.Port,
+                config.Patience,
+                config.Samples
+            ))
+        at += 1
+    }
+    var clocks = vec.New<Clock>()
+    var last Error = .NoServer
+    while !asking.IsEmpty() {
+        const one = asking.Pop() else {
+            return .Err(last)
+        }
+        const got = $one.wait()
+        match got {
+            Ok(clock): clocks.Push($clock)
+            Err(reason): {
+                last = reason
+            }
+        }
+    }
+    if clocks.IsEmpty() return .Err(last)
+    const best = agreed(clocks) else {
+        return .Err(.Disagreed)
+    }
+    .Ok(best)
+}
+
+// Asks one server several times and keeps the surest answer.
+task askOne(
+    $server String,
+    port u64,
+    patience time.Duration,
+    samples u64
+) Result<Clock, Error> {
+    var best Option<Clock> = .None
+    var last Error = .Silent
+    var left = samples
+    while left > 0 {
+        left -= 1
+        const trying = spawn sample($text.Copy(server), port, patience)
+        const got = $trying.wait()
+        match got {
+            Ok(clock): {
+                if isSurer(clock, best) {
+                    best = .Some(clock)
+                }
+            }
+            Err(reason): {
+                last = reason
+                left = leftAfter(last, left)
+            }
+        }
+    }
+    const out = best else {
+        return .Err(last)
+    }
+    .Ok(out)
+}
+
+fn isSurer(clock Clock, best Option<Clock>) bool {
+    match best {
+        None: true
+        Some(other): clock.Doubt < other.Doubt
+    }
+}
+
+// Asking again only helps when an answer got lost.
+fn leftAfter(error Error, left u64) u64 {
+    match error {
+        Silent: left
+        _: 0
+    }
+}
+
+task sample(
+    $server String,
+    port u64,
+    patience time.Duration
+) Result<Clock, Error> {
+    const first = spawn exchange($text.Copy(server), port, patience, false)
+    const got = $first.wait()
+    if !isUnknown(got) return got
+    // The server may have an address of IPv6 only.
+    const second = spawn exchange($server, port, patience, true)
+    const other = $second.wait()
+    other
+}
+
+fn isUnknown(got Result<Clock, Error>) bool {
+    match got {
+        Ok(clock): false
+        Err(reason): isUnknownName(reason)
+    }
+}
+
+fn isUnknownName(error Error) bool {
+    match error {
+        Unknown: true
+        _: false
+    }
+}
+
+fn someNumber() u64 {
+    const data = bytes.Random(8) else {
+        panic("the system has no random numbers")
+    }
+    octets.FromBytes(data).Big(0, 8)
+}
+
+task exchange(
+    $server String,
+    port u64,
+    patience time.Duration,
+    isSix bool
+) Result<Clock, Error> {
+    const deadline = net.DeadlineAfter(patience) else {
+        return .Err(.Silent)
+    }
+    const local = "::" if isSix else "0.0.0.0"
+    const opened = net.OpenDatagram($text.Copy(local), 0, false) else {
+        return .Err(.Network)
+    }
+    const mark = someNumber()
+    const wanted = question(mark)
+    const before = time.MonotonicNow()
+    const sending = spawn net.SendDatagram(
+        $opened,
+        $text.Copy(server),
+        port,
+        $wanted.Bytes()
+    )
+    const sent = $sending.wait()
+    const net.DatagramSendOutcome { Socket as first Value as wasSent } = sent
+    wasSent else reason {
+        return .Err(errorOf(reason))
+    }
+    var socket = first
+    while true {
+        const waiting = spawn net.ReceiveDatagramUntil($socket, 4096, deadline)
+        const waited = $waiting.wait()
+        const after = time.MonotonicNow()
+        const net.DatagramReceiveOutcome { Socket as next Value as came } =
+            waited
+        const datagram = came else reason {
+            return .Err(errorOf(reason))
+        }
+        socket = next
+        const said = readPacket(octets.FromBytes(datagram.Data)) else {
+            continue
+        }
+        // Only the server knows the number, so others are passed over.
+        if said.origin != mark || said.mode != 4 continue
+        return clockOf(said, server, before, after)
+    }
+    .Err(.Silent)
+}
+
+fn errorOf(error net.Error) Error {
+    match error {
+        Timeout: .Silent
+        ResolveFailed: .Unknown
+        InvalidAddress: .Unknown
+        _: .Network
+    }
+}
+
+fn clockOf(
+    said packet,
+    server String,
+    before time.MonotonicInstant,
+    after time.MonotonicInstant
+) Result<Clock, Error> {
+    if said.stratum == 0 {
+        const code = said.mark.Text() else {
+            return .Err(.Useless)
+        }
+        return .Err(.Refused(code = code))
+    }
+    if !isUsable(said) return .Err(.Useless)
+    const whole = after.Nanoseconds() - before.Nanoseconds()
+    const inside = said.sent - said.received
+    if inside > whole return .Err(.Useless)
+    const delay = whole - inside
+    // The way back may have taken all of the time or none of it, so the time
+    // is off by half of it at most.
+    .Ok(Clock {
+        Server = text.Copy(server)
+        Stratum = said.stratum
+        Delay = delay
+        Doubt = said.doubt + delay / 2 + 1
+        Leap = said.leap
+        base = said.sent + delay / 2
+        start = after
+    })
+}
+
+// Refuses servers without a clock of their own, and times that lie before
+// this was written, so that they cannot be.
+fn isUsable(said packet) bool {
+    if said.leap == 3 || said.stratum > 15 return false
+    if said.doubt > 16 * billion() || said.sent < said.received return false
+    said.received > 1735689600 * billion()
+}

@@ -1,0 +1,129 @@
+package ntp
+
+import std.concurrent
+import std.text
+import std.time
+import vec
+
+// The right time, which goes on after it was read. It follows the steady
+// clock of the machine, so nobody changes it by setting the other one.
+@concurrent.Transferable()
+struct Clock {
+    // Holds the server that it comes from.
+    Server String
+    // Holds how many steps the server is away from the best clocks, which
+    // have the number 1.
+    Stratum u64
+    // Holds how many nanoseconds the way there and back took.
+    Delay u64
+    // Holds by how many nanoseconds the time may be off. A steady clock that
+    // goes wrong adds a little to it with each second.
+    Doubt u64
+    // Holds 1 when the last minute of this day has 61 seconds, 2 when it has
+    // 59, and else 0.
+    Leap u64
+    base u64
+    start time.MonotonicInstant
+
+    // Returns the time in nanoseconds since 1970.
+    fn Now(self) u64 {
+        self.at(time.MonotonicNow())
+    }
+
+    // Returns the time in seconds since 1970.
+    fn Unix(self) u64 {
+        self.Now() / billion()
+    }
+
+    // Returns the time that a moment of the steady clock had.
+    fn at(self, moment time.MonotonicInstant) u64 {
+        const now = moment.Nanoseconds()
+        const then = self.start.Nanoseconds()
+        if now >= then return self.base + (now - then)
+        self.base - (then - now)
+    }
+
+    // Returns another one with the same contents.
+    fn Copy(self) Clock {
+        Clock {
+            Server = text.Copy(self.Server)
+            Stratum = self.Stratum
+            Delay = self.Delay
+            Doubt = self.Doubt
+            Leap = self.Leap
+            base = self.base
+            start = self.start
+        }
+    }
+}
+
+fn sameClock(clock Clock) Clock {
+    clock.Copy()
+}
+
+// Finds the clocks that agree. Each says that the time lies between two ends,
+// and the time is where most of them meet. Nothing comes back when no more
+// than half of them meet, for then nobody knows who is right.
+fn agreed(clocks vec.Vec<Clock>) Option<Clock> {
+    const moment = time.MonotonicNow()
+    var best Option<Clock> = .None
+    var most usize = 0
+    var at usize = 0
+    while at < clocks.Len() {
+        const one = clocks.At(at, sameClock) else {
+            return .None
+        }
+        at += 1
+        // Where most meet starts at the lower end of one of them.
+        const low = one.at(moment) - one.Doubt
+        const count = holding(clocks, moment, low)
+        if count > most {
+            most = count
+            best = surest(clocks, moment, low)
+        }
+    }
+    if most * 2 <= clocks.Len() return .None
+    best
+}
+
+fn holds(one Clock, moment time.MonotonicInstant, point u64) bool {
+    const middle = one.at(moment)
+    middle - one.Doubt <= point && point <= middle + one.Doubt
+}
+
+fn holding(
+    clocks vec.Vec<Clock>,
+    moment time.MonotonicInstant,
+    point u64
+) usize {
+    var out usize = 0
+    clocks.Each(fn(at usize, one Clock) void capture(&out, moment, point) {
+        if holds(one, moment, point) {
+            out += 1
+        }
+    })
+    out
+}
+
+// Returns the clock with the least doubt among those that hold a point.
+fn surest(
+    clocks vec.Vec<Clock>,
+    moment time.MonotonicInstant,
+    point u64
+) Option<Clock> {
+    var out Option<Clock> = .None
+    var least u64 = 0
+    clocks.Each(fn(at usize, one Clock) void capture(
+            &out,
+            &least,
+            moment,
+            point
+        ) {
+            const isBetter = out.IsNone() || one.Doubt < least
+            if holds(one, moment, point) && isBetter {
+                least = one.Doubt
+                out = .Some(one.Copy())
+            }
+        })
+    out
+}

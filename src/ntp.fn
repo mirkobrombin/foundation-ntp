@@ -1,0 +1,83 @@
+package ntp
+
+import std.concurrent
+import std.text
+import std.time
+import vec
+
+// Tells why there is no time.
+enum Error {
+    // No server is set.
+    NoServer
+    // The name of the server is not known.
+    Unknown
+    // No answer came in time.
+    Silent
+    // The network failed.
+    Network
+    // The server does not know the time itself, or says what cannot be.
+    Useless
+    // The server does not want to be asked, with its code: `RATE` when it was
+    // asked too often, and `DENY` when it should not be asked again.
+    Refused(code String)
+    // The servers do not agree, so nobody knows which of them is right.
+    Disagreed
+}
+
+// Returns an error in words.
+fn Reason(error Error) String {
+    match error {
+        NoServer: "there is no server to ask"
+        Unknown: "the server is not known"
+        Silent: "no answer came in time"
+        Network: "the network failed"
+        Useless: "the server does not know the time"
+        Refused(code): "the server does not want to be asked: " + code
+        Disagreed: "the servers do not agree"
+    }
+}
+
+// Whom to ask for the time, and how.
+@concurrent.Transferable()
+struct Config {
+    // Holds the names or addresses of the servers.
+    Servers vec.Vec<String>
+    // Holds the port, which is 123.
+    Port u64
+    // Holds how long to wait for each answer.
+    Patience time.Duration
+    // Holds how often to ask each server. The quickest answer counts, for it
+    // is the surest.
+    Samples u64
+
+    // Asks all servers at once. With more than one, most of them must agree,
+    // so three find out when one is wrong. Those that do not answer do not
+    // count.
+    fn Read(self) Task<Result<Clock, Error>> {
+        var names = vec.New<String>()
+        self.Servers.Each(fn(at usize, one String) void capture(&names) {
+            names.Push(text.Copy(one))
+        })
+        spawn readAll($Config {
+            Servers = names
+            Port = self.Port
+            Patience = self.Patience
+            Samples = self.Samples
+        })
+    }
+}
+
+// Returns the settings for some servers, with four questions to each and five
+// seconds for each answer.
+fn From(servers [String]) Config {
+    var names = vec.New<String>()
+    for name in servers {
+        names.Push(text.Copy(name))
+    }
+    Config {
+        Servers = names
+        Port = 123
+        Patience = time.Seconds(5)
+        Samples = 4
+    }
+}

@@ -1,0 +1,68 @@
+package ntp
+
+import octets
+
+// What a server says, with its times in nanoseconds since 1970.
+struct packet {
+    // Holds 3 while the server does not know the time itself.
+    leap u64
+    mode u64
+    stratum u64
+    // Holds how far the server may be off from the best clocks.
+    doubt u64
+    // Holds a code of four letters when the server sends none of its time.
+    mark octets.Octets
+    origin u64
+    received u64
+    sent u64
+}
+
+fn billion() u64 {
+    1000000000
+}
+
+// Turns a time of the protocol into nanoseconds since 1970. It counts from
+// 1900 and starts again in 2036, so small ones belong to the time after that.
+fn unixTime(stamp u64) u64 {
+    var seconds = stamp >> 32
+    if seconds < 0x80000000 {
+        seconds += 0x100000000
+    }
+    const part = ((stamp & 0xFFFFFFFF) * billion()) >> 32
+    if seconds < 2208988800 return 0
+    (seconds - 2208988800) * billion() + part
+}
+
+// Turns a short number, with 16 bits after the point, into nanoseconds.
+fn shortTime(value u64) u64 {
+    (value * billion()) >> 16
+}
+
+fn question(mark u64) octets.Octets {
+    var out = octets.New()
+    // Version 4, from a client.
+    out.Push(0x23)
+    out.Resize(40, 0)
+    // Servers send this back as it is. It is no time but a number that nobody
+    // can guess, so it tells nothing about this machine, and nobody else can
+    // answer.
+    out.PushBig(mark, 8)
+    out
+}
+
+fn readPacket(data octets.Octets) Option<packet> {
+    if data.Len() < 48 return .None
+    const first = data.At(0)
+    const version = (first >> 3) & 7
+    if version < 3 || version > 4 return .None
+    .Some(packet {
+        leap = first >> 6
+        mode = first & 7
+        stratum = data.At(1)
+        doubt = shortTime(data.Big(4, 4)) / 2 + shortTime(data.Big(8, 4))
+        mark = data.Part(12, 16)
+        origin = data.Big(24, 8)
+        received = unixTime(data.Big(32, 8))
+        sent = unixTime(data.Big(40, 8))
+    })
+}
